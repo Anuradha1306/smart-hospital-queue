@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {mergeSort} from './structures.js';
+import {localDateString} from './store.js';
 
 test('merge sort preserves the order of ties', () => {
   const words = ['a1', 'b1', 'a2'];
@@ -63,7 +64,9 @@ test('HTTP patient and staff workflows persist through restart', async t => {
 
   await start();
   assert.equal((await fetch(url + '/')).status, 200);
+  assert.equal((await fetch(url + '/qr.js')).status, 200);
   assert.equal((await request('/api/staff/doctor/1')).status, 401);
+  assert.equal((await request('/api/staff/analytics')).status, 401);
   await signIn();
 
   assert.equal((await issue(1, 'No account')).status, 401);
@@ -84,6 +87,13 @@ test('HTTP patient and staff workflows persist through restart', async t => {
   const other = (await issue(2, 'Patient D')).data.key;
   assert.equal((await track(second)).data.ahead, 1);
   assert.equal((await track(other)).data.ahead, 0);
+
+  // Patient dashboard includes estimated wait and position for waiting tokens
+  const accountBefore = (await request('/api/patient/account')).data;
+  const secondSummary = accountBefore.tokens.find(t => t.key === second);
+  assert.equal(secondSummary.ahead, 1);
+  assert.ok(Array.isArray(secondSummary.estimate) && secondSummary.estimate.length === 2);
+
   const initial = (await staffDoctor(1)).data.tokens;
   assert.equal(initial.length, 3);
   for (const token of initial.slice(1).reverse()) {
@@ -99,6 +109,7 @@ test('HTTP patient and staff workflows persist through restart', async t => {
   assert.deepEqual(calls.map(call => call.status).sort(), [200, 409]);
   assert.equal((await track(second)).data.status, 'Called');
   assert.equal((await request('/api/patient/account')).data.notifications[0].event, 'Called');
+
   patient = await patientSession('register', 'patient-two');
   assert.equal((await track(second)).status, 404);
   assert.equal((await request('/api/track/' + first.data.key, {})).status, 404);
@@ -107,15 +118,57 @@ test('HTTP patient and staff workflows persist through restart', async t => {
   assert.deepEqual(privateAccount.notifications, []);
   assert.equal((await request('/api/patient/logout', {})).status, 200);
   assert.equal((await request('/api/patient/account')).status, 401);
-  patient = await patientSession("login", "patient-one");
+
+  patient = await patientSession('login', 'patient-one');
   assert.equal((await staffToken(initial[1].id, 'missed')).status, 200);
   assert.equal((await staffToken(initial[1].id, 'requeue')).status, 200);
   assert.equal((await track(second)).data.ahead, 1);
 
+  // Doctor availability dashboard statuses: Busy still allows tokens, On break pauses
+  await staffDoctor(1, {action: 'status', status: 'Busy'});
+  let doc1 = (await request('/api/doctors')).data.doctors.find(d => d.id === 1);
+  assert.equal(doc1.status, 'Busy');
+  assert.equal(doc1.available, 1);
+
   await staffDoctor(1, {action: 'availability', available: false});
+  doc1 = (await request('/api/doctors')).data.doctors.find(d => d.id === 1);
+  assert.equal(doc1.status, 'On break');
   assert.equal((await issue(1, 'Unavailable')).status, 409);
   assert.equal((await staffDoctor(1, {action: 'next'})).status, 409);
   assert.equal((await track(second)).data.estimate, null);
+  assert.ok((await request('/api/patient/account')).data.notifications.some(n => n.event === 'Doctor unavailable'));
+
+  // Appointment booking system stays independent from walk-in queues
+  const today = localDateString();
+  const slotsBefore = (await request(`/api/appointments/slots?doctor=1&date=${today}`)).data;
+  assert.ok(slotsBefore.slots.some(s => s.time === '10:00' && s.available));
+  const aptReq = randomUUID();
+  const booked = await request('/api/appointments', {
+    doctor: 1, slotDate: today, slotTime: '10:00', reason: 'Follow-up checkup', request: aptReq,
+  });
+  assert.equal(booked.status, 201);
+  assert.equal(booked.data.appointment.code, 'APT-001');
+  assert.equal(booked.data.appointment.status, 'Scheduled');
+  // Idempotent booking returns same appointment
+  const bookedDup = await request('/api/appointments', {
+    doctor: 1, slotDate: today, slotTime: '10:00', reason: 'Follow-up checkup', request: aptReq,
+  });
+  assert.equal(bookedDup.data.appointment.id, booked.data.appointment.id);
+  // Different request for same slot fails with 409
+  const conflict = await request('/api/appointments', {
+    doctor: 1, slotDate: today, slotTime: '10:00', reason: 'Another patient', request: randomUUID(),
+  });
+  assert.equal(conflict.status, 409);
+  // Walk-in queue is unaffected
+  assert.equal((await track(second)).data.ahead, 1);
+
+  // Reception manages appointment arrivals
+  const staffApts = (await request('/api/staff/appointments?date=' + today, undefined, true)).data.appointments;
+  assert.equal(staffApts.length, 1);
+  assert.equal((await request('/api/staff/appointment/' + booked.data.appointment.id, {action: 'arrive'}, true)).status, 200);
+  assert.equal((await request('/api/staff/appointment/' + booked.data.appointment.id, {action: 'complete'}, true)).status, 200);
+  const myApts = (await request('/api/patient/appointments')).data.appointments;
+  assert.equal(myApts[0].status, 'Completed');
 
   await stop();
   await start();
@@ -129,4 +182,13 @@ test('HTTP patient and staff workflows persist through restart', async t => {
   assert.equal((await staffToken(initial[0].id, 'start')).status, 200);
   assert.equal((await staffToken(initial[0].id, 'complete')).status, 200);
   assert.equal((await track(first.data.key)).data.status, 'Completed');
+
+  // Hospital analytics dashboard reflects real data
+  const analytics = (await request('/api/staff/analytics', undefined, true)).data;
+  assert.equal(analytics.summary.servedToday, 1);
+  assert.equal(analytics.summary.currentlyWaiting, 2); // second (D1-002) and other (D2-004)
+  assert.equal(analytics.summary.cancelledTokens, 1);
+  assert.equal(analytics.appointments.Completed, 1);
+  assert.ok(analytics.peakHours.length >= 1);
+  assert.ok(analytics.doctorStats.some(d => d.id === 1 && d.servedToday === 1 && d.cancelled === 1));
 });

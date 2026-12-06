@@ -52,7 +52,14 @@ The database is migrated automatically. Tokens created before patient sign-in st
 
 ## Patient notifications
 
-My account shows each patient their own saved called and missed notifications. Keep the token tracking page open for live desktop alerts. In-page alerts appear when a token is next or has one waiting token ahead, when reception calls or marks it missed, and when its queue pauses or resumes. On a supported desktop browser, select **Enable desktop alerts**, then allow notifications when prompted. Desktop alerts can appear while the tracking tab is in the background. This feature does not send SMS, email, or alerts after the tracking page closes.
+My account shows each patient their own saved called, missed, doctor availability, and queue pause/resume notifications, along with estimated waiting times for active tokens. Keep the token tracking page open for live desktop alerts. In-page alerts appear when a token is next or has one waiting token ahead, when estimated wait reaches roughly five minutes or less, when reception calls, cancels, or marks a token missed, and when a doctor becomes unavailable or a queue pauses or resumes. On a supported desktop browser, select **Enable desktop alerts**, then allow notifications when prompted. Desktop alerts can appear while the tracking tab is in the background. This feature does not send SMS, email, or alerts after the tracking page closes.
+
+## Additional features
+
+- **QR Code Token Tracking**: Each token displays a self-hosted SVG QR code encoding its live tracking URL, with SVG download, link copy, and quick QR/key lookup in My account.
+- **Multiple Doctor Availability Dashboard**: Both the Doctors directory and Reception dashboard show all doctors with `Available`, `Busy`, `On break`, and `Unavailable` statuses, waiting patient counts, and live status controls for reception.
+- **Advance Appointment Booking**: Patients can choose a department, doctor, date, and available time slot under **Appointments** to receive a confirmation code (`APT-xxx`), kept completely separate from walk-in queues. Reception can view upcoming appointments and manage arrivals (`Arrived`, `Completed`, `No-show`, `Cancelled`).
+- **Hospital Analytics Dashboard**: Reception includes live KPIs (served today, currently waiting, average waiting time, average consultation duration, cancelled tokens) plus SVG charts for peak hospital hours and doctor-wise volume.
 
 ## Verify
 
@@ -60,4 +67,4 @@ My account shows each patient their own saved called and missed notifications. K
 npm test
 ```
 
-The tests cover sorting, authorization, token idempotency, SSE, priority tie-breaking, independent queues, cancellation, missed-token requeue, simultaneous Call Next requests, paused queues, consultation completion, and recovery after a server restart.
+The tests cover sorting, authorization, token idempotency, SSE, priority tie-breaking, independent queues, cancellation, missed-token requeue, paused/busy/on-break queues, appointment booking and arrival management, hospital analytics, QR code generation, enhanced notification transitions, consultation completion, and recovery after a server restart.

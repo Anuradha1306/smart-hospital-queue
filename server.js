@@ -18,6 +18,7 @@ const hash = value => createHash('sha256').update(value).digest();
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/notifications.js', ['notifications.js', 'text/javascript']],
+  ['/qr.js', ['qr.js', 'text/javascript']],
   ['/app.js', ['app.js', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
   ['/structures.js', ['../structures.js', 'text/javascript']],
@@ -108,14 +109,28 @@ createServer(async (req, res) => {
     if (method === 'GET' && path === '/api/doctors') {
       const tree = specialtyTree(hospital.doctors());
       const specialty = url.searchParams.get('specialty');
+      const statusFilter = url.searchParams.get('status');
       const query = (url.searchParams.get('q') || '').toLowerCase();
       const matching = tree.children.filter(branch => !specialty || branch.name === specialty)
         .flatMap(branch => branch.children)
-        .filter(doctor => (doctor.name + ' ' + doctor.specialty).toLowerCase().includes(query));
-      const compare = url.searchParams.get('sort') === 'name'
+        .filter(doctor => (!statusFilter || doctor.status === statusFilter)
+          && (doctor.name + ' ' + doctor.specialty + ' ' + doctor.status).toLowerCase().includes(query));
+      const sortParam = url.searchParams.get('sort');
+      const compare = sortParam === 'name'
         ? (a, b) => a.name.localeCompare(b.name)
-        : (a, b) => (a.estimate?.[1] ?? Infinity) - (b.estimate?.[1] ?? Infinity) || a.name.localeCompare(b.name);
-      return json(res, {doctors: mergeSort(matching, compare), specialties: tree.children.map(branch => branch.name)});
+        : sortParam === 'waiting'
+          ? (a, b) => b.waiting - a.waiting || a.name.localeCompare(b.name)
+          : (a, b) => (a.estimate?.[1] ?? Infinity) - (b.estimate?.[1] ?? Infinity) || a.name.localeCompare(b.name);
+      return json(res, {
+        doctors: mergeSort(matching, compare),
+        specialties: tree.children.map(branch => branch.name),
+        tree,
+      });
+    }
+    if (method === 'GET' && path === '/api/appointments/slots') {
+      const doctor = Number(url.searchParams.get('doctor'));
+      const date = url.searchParams.get('date') || '';
+      return json(res, hospital.appointmentSlots(doctor, date));
     }
     if (method === 'POST' && ['/api/patient/register', '/api/patient/login'].includes(path)) {
       const data = await body(req);
@@ -150,8 +165,38 @@ createServer(async (req, res) => {
     }
     if (method === 'GET' && path === '/api/patient/account') {
       const patient = patientAccount(req);
-      return json(res, {name: patient.name, tokens: hospital.patientTokens(patient.id),
-        notifications: hospital.patientNotifications(patient.id)});
+      return json(res, {
+        name: patient.name,
+        tokens: hospital.patientTokens(patient.id),
+        notifications: hospital.patientNotifications(patient.id),
+        appointments: hospital.patientAppointments(patient.id),
+      });
+    }
+    if (method === 'GET' && path === '/api/patient/appointments') {
+      const patient = patientAccount(req);
+      return json(res, {appointments: hospital.patientAppointments(patient.id)});
+    }
+    if (method === 'POST' && path === '/api/appointments') {
+      const patient = patientAccount(req);
+      const data = await body(req);
+      const request = field(data.request, 'Request ID', 64);
+      if (!/^[a-f0-9-]{36}$/i.test(request)) fail(400, 'Invalid request ID.');
+      const appointment = hospital.bookAppointment({
+        doctor: Number(data.doctor),
+        patient: patient.id,
+        slotDate: field(data.slotDate, 'Appointment date', 10),
+        slotTime: field(data.slotTime, 'Appointment time', 5),
+        reason: field(data.reason, 'Reason', 250),
+        request,
+      });
+      return changed(res, {appointment}, 201);
+    }
+    const cancelApt = path.match(/^\/api\/appointments\/(\d+)\/cancel$/);
+    if (cancelApt && method === 'POST') {
+      const patient = patientAccount(req);
+      await body(req);
+      hospital.cancelAppointment(Number(cancelApt[1]), patient.id);
+      return changed(res);
     }
     if (method === 'POST' && path === '/api/token') {
       const patient = patientAccount(req);
@@ -192,6 +237,22 @@ createServer(async (req, res) => {
         return json(res, {ok: true});
       }
       if (method === 'GET' && path === '/api/staff/session') return json(res, {ok: true});
+      if (method === 'GET' && path === '/api/staff/analytics') return json(res, hospital.analytics());
+      if (method === 'GET' && path === '/api/staff/appointments') {
+        return json(res, {
+          appointments: hospital.staffAppointments({
+            date: url.searchParams.get('date') || undefined,
+            doctor: url.searchParams.get('doctor') || undefined,
+            status: url.searchParams.get('status') || undefined,
+          }),
+        });
+      }
+      const staffApt = path.match(/^\/api\/staff\/appointment\/(\d+)$/);
+      if (staffApt && method === 'POST') {
+        const data = await body(req);
+        hospital.changeAppointment(Number(staffApt[1]), data.action);
+        return changed(res);
+      }
       const doctor = path.match(/^\/api\/staff\/doctor\/(\d+)$/);
       if (doctor && method === 'GET') {
         return json(res, hospital.staffQueue(Number(doctor[1]), url.searchParams.get('q')?.trim()));
@@ -202,6 +263,10 @@ createServer(async (req, res) => {
         if (data.action === 'next') return changed(res, {code: hospital.callNext(doctorId)});
         if (data.action === 'availability' && typeof data.available === 'boolean') {
           hospital.setAvailability(doctorId, data.available);
+          return changed(res);
+        }
+        if (data.action === 'status' && typeof data.status === 'string') {
+          hospital.setAvailability(doctorId, undefined, data.status);
           return changed(res);
         }
         fail(400, 'Unknown doctor action.');
