@@ -118,30 +118,39 @@ function doctorsPage() {
       <input required name="symptom" maxlength="180" placeholder="e.g. skin rash"></label>
       <p class="muted small">Uses keyword matching for department suggestions. A clinician assesses symptoms and urgency.</p>
       <div><button type="submit">Suggest a specialty</button></div><div id="suggestion" role="status"></div></form></details>
-    <section class="panel"><h2>Doctor availability &amp; queues</h2><div class="row">
-      <label>Search<input id="search" placeholder="Doctor or specialty"></label>
-      <label>Specialty<select id="specialty"><option value="">All specialties</option></select></label>
-      <label>Status<select id="status-filter"><option value="">All statuses</option>
-        ${DOCTOR_STATUSES.map(s => `<option value="${s}">${s}</option>`).join('')}</select></label>
-      <label>Sort by<select id="sort"><option value="wait">Estimated wait</option>
-        <option value="waiting">Waiting patients</option><option value="name">Doctor name</option></select></label>
-    </div></section>
     <section class="panel">
-      <div class="row space"><h2>Live Doctor Availability Board</h2><span id="availability-summary" class="small muted"></span></div>
-      <div class="table-wrap"><table><thead><tr>
-        <th>Doctor</th><th>Specialty</th><th>Status</th><th>Waiting patients</th><th>Est. wait</th><th>Now serving</th><th>Action</th>
-      </tr></thead><tbody id="doctor-board"><tr><td colspan="7">Loading doctors…</td></tr></tbody></table></div>
+      <div class="row space"><h2>Doctor availability &amp; queues</h2>
+        <div class="actions">
+          <span id="availability-summary" class="small muted"></span>
+          <button type="button" id="toggle-doc-view" class="secondary">Table view</button>
+        </div>
+      </div>
+      <div class="row">
+        <label>Search<input id="search" placeholder="Doctor or specialty"></label>
+        <label>Specialty<select id="specialty"><option value="">All specialties</option></select></label>
+        <label>Status<select id="status-filter"><option value="">All statuses</option>
+          ${DOCTOR_STATUSES.map(s => `<option value="${s}">${s}</option>`).join('')}</select></label>
+        <label>Sort by<select id="sort"><option value="wait">Estimated wait</option>
+          <option value="waiting">Waiting patients</option><option value="name">Doctor name</option></select></label>
+      </div>
     </section>
-    <div id="doctor-list" class="grid">Loading doctors…</div>`;
+    <div id="doctor-list">Loading doctors…</div>`;
 
   const search = app.querySelector('#search');
   const specialty = app.querySelector('#specialty');
   const statusFilter = app.querySelector('#status-filter');
   const sort = app.querySelector('#sort');
-  const board = app.querySelector('#doctor-board');
   const summary = app.querySelector('#availability-summary');
   const list = app.querySelector('#doctor-list');
+  const toggleBtn = app.querySelector('#toggle-doc-view');
+  let viewMode = 'cards';
   let lastRequest = 0;
+
+  toggleBtn.onclick = safe(async () => {
+    viewMode = viewMode === 'cards' ? 'table' : 'cards';
+    toggleBtn.textContent = viewMode === 'cards' ? 'Table view' : 'Card view';
+    await refresh();
+  });
 
   refresh = async () => {
     const request = ++lastRequest;
@@ -166,29 +175,38 @@ function doctorsPage() {
       if (!previous || previous.estimate[1] > doctor.estimate[1]) shortest.set(doctor.specialty, doctor);
     }
 
-    board.innerHTML = doctors.map(doctor => `<tr>
-      <td><strong>${escape(doctor.name)}</strong></td>
-      <td>${escape(doctor.specialty)}</td>
-      <td><span class="tag ${statusClass(doctor.status)}">${escape(doctor.status)}</span></td>
-      <td>${doctor.waiting}</td>
-      <td>${escape(estimate(doctor.estimate))}</td>
-      <td>${escape(doctor.current || '—')}</td>
-      <td><button class="secondary" data-id="${doctor.id}" ${doctor.available ? '' : 'disabled'}>Get token</button></td>
-    </tr>`).join('') || '<tr><td colspan="7">No doctors match your search.</td></tr>';
+    if (viewMode === 'table') {
+      list.className = 'panel';
+      list.innerHTML = `<div class="table-wrap"><table><thead><tr>
+        <th>Doctor</th><th>Specialty</th><th>Status</th><th>Waiting patients</th><th>Est. wait</th><th>Now serving</th><th>Action</th>
+      </tr></thead><tbody>${doctors.map(doctor => `<tr>
+        <td><strong>${escape(doctor.name)}</strong></td>
+        <td>${escape(doctor.specialty)}</td>
+        <td><span class="tag ${statusClass(doctor.status)}">${escape(doctor.status)}</span></td>
+        <td>${doctor.waiting}</td>
+        <td>${escape(estimate(doctor.estimate))}</td>
+        <td>${escape(doctor.current || '—')}</td>
+        <td><div class="actions">
+          <button data-id="${doctor.id}" ${doctor.available ? '' : 'disabled'}>Get token</button>
+          <a class="small" href="#appointments">Book slot</a>
+        </div></td>
+      </tr>`).join('') || '<tr><td colspan="7">No doctors match your search.</td></tr>'}</tbody></table></div>`;
+    } else {
+      list.className = 'grid';
+      list.innerHTML = doctors.map(doctor => `
+        <article class="panel"><span class="tag ${statusClass(doctor.status)}">${escape(doctor.status)}</span>
+        <h3>${escape(doctor.name)}</h3><p class="muted">${escape(doctor.specialty)}</p>
+        <p><strong>${doctor.waiting}</strong> waiting · <strong>${escape(estimate(doctor.estimate))}</strong></p>
+        <p class="small muted">Now serving: <strong>${escape(doctor.current || '—')}</strong> · Avg consultation · ${doctor.avgDuration} min</p>
+        ${shortest.get(doctor.specialty) === doctor && doctors.filter(item => item.available && item.specialty === doctor.specialty).length > 1
+          ? '<p class="small">Shortest estimated wait in this specialty</p>' : ''}
+        <div class="actions">
+          <button data-id="${doctor.id}" ${doctor.available ? '' : 'disabled'}>Get token</button>
+          <a class="small" href="#appointments">Book slot</a>
+        </div></article>`).join('') || '<p>No doctors match your search.</p>';
+    }
 
-    list.innerHTML = doctors.map(doctor => `
-      <article class="panel"><span class="tag ${statusClass(doctor.status)}">${escape(doctor.status)}</span>
-      <h3>${escape(doctor.name)}</h3><p class="muted">${escape(doctor.specialty)}</p>
-      <p><strong>${doctor.waiting}</strong> waiting · <strong>${escape(estimate(doctor.estimate))}</strong></p>
-      <p class="small muted">Avg consultation · ${doctor.avgDuration} min</p>
-      ${shortest.get(doctor.specialty) === doctor && doctors.filter(item => item.available && item.specialty === doctor.specialty).length > 1
-        ? '<p class="small">Shortest estimated wait in this specialty</p>' : ''}
-      <div class="actions">
-        <button data-id="${doctor.id}" ${doctor.available ? '' : 'disabled'}>Get token</button>
-        <a class="small" href="#appointments">Book slot</a>
-      </div></article>`).join('') || '<p>No doctors match your search.</p>';
-
-    app.querySelectorAll('button[data-id]').forEach(button => {
+    list.querySelectorAll('button[data-id]').forEach(button => {
       button.onclick = safe(() => book(doctors.find(doctor => doctor.id === Number(button.dataset.id))));
     });
   };
@@ -316,7 +334,7 @@ async function patientAccountPage(version) {
       ${account.tokens.map(token => `<article class="token-row row space">
         <div>
           <a href="#track/${escape(token.key)}"><strong>${escape(token.code)}</strong></a> · ${escape(token.doctor)}
-          <span class="small muted">(${escape(token.specialty || '')})</span>
+          <span class="small muted">(${escape(token.specialty || '')})${token.appointmentCode ? ' · ' + escape(token.appointmentCode + ' (' + token.slotDate + ' ' + token.slotTime + ')') : ''}</span>
           ${token.status === 'Waiting'
             ? `<p class="small">Position: <strong>${token.ahead === 0 ? 'Next in queue' : token.ahead + ' ahead'}</strong> ·
                <strong>${escape(estimateSentence(token.estimate))}</strong>
@@ -325,16 +343,19 @@ async function patientAccountPage(version) {
         </div>
         <div class="actions">
           <span class="tag ${statusClass(token.status)}">${escape(token.status)}</span>
+          <a class="tag" href="#track/${escape(token.key)}">Track</a>
           <button class="secondary" data-qr="${escape(token.key)}" data-code="${escape(token.code)}" data-doctor="${escape(token.doctor)}">QR code</button>
         </div></article>`).join('') || '<p class="muted">No tokens yet.</p>'}
       <h2>My appointments</h2>
       ${account.appointments?.length ? account.appointments.map(apt => `<article class="token-row row space">
         <div>
           <strong>${escape(apt.code)}</strong> · Confirmation <code>${escape(apt.confirmation)}</code> · ${escape(apt.doctor)} (${escape(apt.department)})
-          <p class="small muted">${escape(apt.slotDate)} at ${escape(apt.slotTime)} · ${escape(apt.reason)}</p>
+          <p class="small muted">${escape(apt.slotDate)} at ${escape(apt.slotTime)} · ${escape(apt.reason)}${apt.tokenCode ? ' · Token ' + escape(apt.tokenCode) : ''}</p>
         </div>
         <div class="actions">
           <span class="tag ${statusClass(apt.status)}">${escape(apt.status)}</span>
+          ${apt.trackingKey ? `<a class="tag" href="#track/${escape(apt.trackingKey)}">Track token</a>` : ''}
+          ${apt.trackingKey && apt.tokenCode ? `<button class="secondary" data-qr="${escape(apt.trackingKey)}" data-code="${escape(apt.tokenCode)}" data-doctor="${escape(apt.doctor)}">QR code</button>` : ''}
           ${apt.status === 'Scheduled' ? `<button class="secondary" data-cancel-apt="${apt.id}">Cancel</button>` : ''}
         </div></article>`).join('') : '<p class="muted">No scheduled appointments yet. <a href="#appointments">Book one</a>.</p>'}
       <h2>Notifications</h2>
@@ -462,13 +483,18 @@ async function appointmentsPage(version) {
       mineBox.innerHTML = appointments.length ? appointments.map(apt => `<article class="token-row row space">
         <div>
           <strong>${escape(apt.code)}</strong> · Confirmation <code>${escape(apt.confirmation)}</code> · ${escape(apt.doctor)} (${escape(apt.department)})
-          <p class="small muted">${escape(apt.slotDate)} at ${escape(apt.slotTime)} · ${escape(apt.reason)}</p>
+          <p class="small muted">${escape(apt.slotDate)} at ${escape(apt.slotTime)} · ${escape(apt.reason)}${apt.tokenCode ? ' · Token ' + escape(apt.tokenCode) : ''}</p>
         </div>
         <div class="actions">
           <span class="tag ${statusClass(apt.status)}">${escape(apt.status)}</span>
+          ${apt.trackingKey ? `<a class="tag" href="#track/${escape(apt.trackingKey)}">Track token</a>` : ''}
+          ${apt.trackingKey && apt.tokenCode ? `<button type="button" class="secondary" data-qr="${escape(apt.trackingKey)}" data-code="${escape(apt.tokenCode)}" data-doctor="${escape(apt.doctor)}">QR code</button>` : ''}
           ${apt.status === 'Scheduled' ? `<button type="button" class="secondary" data-cancel="${apt.id}">Cancel</button>` : ''}
         </div>
       </article>`).join('') : '<p class="muted">No appointments booked yet.</p>';
+      mineBox.querySelectorAll('[data-qr]').forEach(btn => {
+        btn.onclick = () => showQrModal(btn.dataset.code, btn.dataset.qr, btn.dataset.doctor);
+      });
       mineBox.querySelectorAll('[data-cancel]').forEach(btn => {
         btn.onclick = () => modal('<h2>Cancel appointment?</h2><p>This slot will be released.</p>', async () => {
           await api('/appointments/' + btn.dataset.cancel + '/cancel', {});
@@ -487,10 +513,18 @@ async function appointmentsPage(version) {
   refresh = async () => {
     await Promise.all([loadSlots(), loadMine()]);
     if (lastConfirmed) {
-      confirmBox.innerHTML = `<div class="banner-confirm">
-        <h3>5. Appointment confirmed · ${escape(lastConfirmed.code)}</h3>
-        <p>Confirmation code: <strong>${escape(lastConfirmed.confirmation)}</strong> · ${escape(lastConfirmed.doctorName)} (${escape(lastConfirmed.department)})</p>
-        <p class="small">Scheduled for <strong>${escape(lastConfirmed.slot_date)} at ${escape(lastConfirmed.slot_time)}</strong>. Please arrive 10 minutes early and check in at reception.</p>
+      const trackUrl = lastConfirmed.trackingKey ? location.origin + '/#track/' + lastConfirmed.trackingKey : '';
+      const qr = trackUrl ? qrSvg(trackUrl, {size: 130, label: 'QR code for token ' + lastConfirmed.tokenCode}) : '';
+      confirmBox.innerHTML = `<div class="banner-confirm row space">
+        <div>
+          <h3>5. Appointment confirmed · ${escape(lastConfirmed.code)}</h3>
+          <p>Confirmation code: <strong>${escape(lastConfirmed.confirmation)}</strong> · Token: <strong>${escape(lastConfirmed.tokenCode || '—')}</strong></p>
+          <p>${escape(lastConfirmed.doctorName)} (${escape(lastConfirmed.department)}) · <strong>${escape(lastConfirmed.slot_date)} at ${escape(lastConfirmed.slot_time)}</strong></p>
+          ${lastConfirmed.trackingKey ? `<div class="actions">
+            <a href="#track/${escape(lastConfirmed.trackingKey)}"><strong>Track token &amp; live queue</strong></a>
+          </div>` : ''}
+        </div>
+        ${qr ? `<div class="qr-box">${qr}<span class="small muted">Scan to track</span></div>` : ''}
       </div>`;
     }
   };
@@ -817,7 +851,7 @@ async function staffPage(version) {
           <div class="table-wrap"><table><thead><tr>
             <th>Doctor</th><th>Specialty</th><th>Status</th><th>Waiting</th><th>Now serving</th><th>Update availability</th><th>Queue</th>
           </tr></thead><tbody>
-            ${directory.doctors.map(doc => `<tr>
+            ${directory.doctors.map(doc => `<tr ${doc.id === id ? 'style="background:#f2faf8"' : ''}>
               <td><strong>${escape(doc.name)}</strong></td>
               <td>${escape(doc.specialty)}</td>
               <td><span class="tag ${statusClass(doc.status)}">${escape(doc.status)}</span></td>
@@ -826,14 +860,25 @@ async function staffPage(version) {
               <td><select class="compact-select" data-doc-status="${doc.id}" aria-label="Status for ${escape(doc.name)}">
                 ${DOCTOR_STATUSES.map(st => `<option value="${st}" ${doc.status === st ? 'selected' : ''}>${st}</option>`).join('')}
               </select></td>
-              <td><button type="button" class="secondary" data-select-doc="${doc.id}">Manage</button></td>
+              <td><button type="button" class="secondary" data-select-doc="${doc.id}">${doc.id === id ? 'Selected' : 'Manage'}</button></td>
             </tr>`).join('')}
           </tbody></table></div>
         </section>
         <section id="staff-queue" class="panel">
           <div class="row space"><h2>${escape(doctor.name)} · Queue</h2>
             <span class="tag ${statusClass(doctor.status)}">${escape(doctor.status)}</span></div>
-          <p>Now serving <strong>${escape(doctor.current || '—')}</strong> · Avg consultation <strong>${queue.avgDuration} min</strong></p>
+          <p>Now serving <strong>${escape(doctor.current || '—')}</strong> · Waiting <strong>${doctor.waiting}</strong> · Avg consultation <strong>${queue.avgDuration} min</strong></p>
+          ${queue.active ? `<div class="banner-confirm row space">
+            <div>
+              <strong>Now serving: ${escape(queue.active.code)} · ${escape(queue.active.name)}</strong>
+              <p class="small muted">${escape(queue.active.status)} · ${escape(queue.active.reason)}</p>
+            </div>
+            <div class="actions">
+              ${queue.active.status === 'Called' ? `<button type="button" data-action="start" data-id="${queue.active.id}">Start consultation</button>` : ''}
+              <button type="button" data-action="complete" data-id="${queue.active.id}">Complete</button>
+              ${queue.active.status === 'Called' ? `<button type="button" class="secondary" data-action="missed" data-id="${queue.active.id}">Mark missed</button>` : ''}
+            </div>
+          </div>` : ''}
           <div class="chips">${['Waiting', 'Completed', 'Missed', 'Cancelled'].map(status =>
             '<span class="tag">' + status + ' ' + (queue.counts[status] || 0) + '</span>').join('')}</div>
           <div class="actions">
@@ -886,7 +931,7 @@ async function staffPage(version) {
           <th>Code</th><th>Patient</th><th>Doctor</th><th>Date &amp; Time</th><th>Reason</th><th>Status</th><th>Manage arrival</th>
         </tr></thead><tbody>
           ${appointments.map(apt => `<tr>
-            <td><strong>${escape(apt.code)}</strong><br><span class="small muted">${escape(apt.confirmation)}</span></td>
+            <td><strong>${escape(apt.code)}</strong><br><span class="small muted">${escape(apt.confirmation)}${apt.tokenCode ? ' · ' + escape(apt.tokenCode) : ''}</span></td>
             <td>${escape(apt.patientName)}</td>
             <td>${escape(apt.doctor)}<br><span class="small muted">${escape(apt.department)}</span></td>
             <td>${escape(apt.slotDate)} · <strong>${escape(apt.slotTime)}</strong></td>
@@ -961,14 +1006,15 @@ async function staffPage(version) {
 function staffToken(token, expanded) {
   const actions = {
     Waiting: [['priority', 'Set priority'], ['cancel', 'Cancel']],
-    Called: [['start', 'Start consultation'], ['missed', 'Mark missed'], ['cancel', 'Cancel']],
+    Called: [['start', 'Start consultation'], ['complete', 'Complete'], ['missed', 'Mark missed'], ['cancel', 'Cancel']],
     'In consultation': [['complete', 'Complete']],
     Missed: [['requeue', 'Requeue']],
   }[token.status] || [];
   const waitInfo = token.ahead === undefined
     ? ''
     : ` · ${token.ahead} ahead${token.estimate ? ' · Est. ' + estimate(token.estimate) : ''}`;
-  return `<article class="token-row"><div class="row space"><strong>${escape(token.code)} · ${escape(token.name)}</strong>
+  const aptBadge = token.appointmentCode ? ` · ${token.appointmentCode} (${token.slotDate} ${token.slotTime})` : '';
+  return `<article class="token-row"><div class="row space"><strong>${escape(token.code)} · ${escape(token.name)}${escape(aptBadge)}</strong>
     <span class="tag ${statusClass(token.status)}">${escape(token.status)}${token.priority ? ' · Priority ' + token.priority : ''}</span></div>
     <p class="muted">${escape(token.reason)}${waitInfo}</p>
     <div class="actions">${actions.map(([key, label]) =>

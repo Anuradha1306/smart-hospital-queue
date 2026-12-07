@@ -138,7 +138,7 @@ test('HTTP patient and staff workflows persist through restart', async t => {
   assert.equal((await track(second)).data.estimate, null);
   assert.ok((await request('/api/patient/account')).data.notifications.some(n => n.event === 'Doctor unavailable'));
 
-  // Appointment booking system stays independent from walk-in queues
+  // Appointment booking produces a tracking link & linked queue token
   const today = localDateString();
   const slotsBefore = (await request(`/api/appointments/slots?doctor=1&date=${today}`)).data;
   assert.ok(slotsBefore.slots.some(s => s.time === '10:00' && s.available));
@@ -149,26 +149,31 @@ test('HTTP patient and staff workflows persist through restart', async t => {
   assert.equal(booked.status, 201);
   assert.equal(booked.data.appointment.code, 'APT-001');
   assert.equal(booked.data.appointment.status, 'Scheduled');
-  // Idempotent booking returns same appointment
+  assert.ok(booked.data.appointment.trackingKey);
+  assert.ok(booked.data.appointment.tokenCode);
+  assert.equal((await track(booked.data.appointment.trackingKey)).data.ahead, 2);
+  // Idempotent booking returns same appointment & tracking key
   const bookedDup = await request('/api/appointments', {
     doctor: 1, slotDate: today, slotTime: '10:00', reason: 'Follow-up checkup', request: aptReq,
   });
   assert.equal(bookedDup.data.appointment.id, booked.data.appointment.id);
+  assert.equal(bookedDup.data.appointment.trackingKey, booked.data.appointment.trackingKey);
   // Different request for same slot fails with 409
   const conflict = await request('/api/appointments', {
     doctor: 1, slotDate: today, slotTime: '10:00', reason: 'Another patient', request: randomUUID(),
   });
   assert.equal(conflict.status, 409);
-  // Walk-in queue is unaffected
+  // Existing walk-in positions ahead of the new appointment are preserved
   assert.equal((await track(second)).data.ahead, 1);
 
-  // Reception manages appointment arrivals
+  // Reception manages appointment arrivals and syncs token state
   const staffApts = (await request('/api/staff/appointments?date=' + today, undefined, true)).data.appointments;
   assert.equal(staffApts.length, 1);
   assert.equal((await request('/api/staff/appointment/' + booked.data.appointment.id, {action: 'arrive'}, true)).status, 200);
   assert.equal((await request('/api/staff/appointment/' + booked.data.appointment.id, {action: 'complete'}, true)).status, 200);
   const myApts = (await request('/api/patient/appointments')).data.appointments;
   assert.equal(myApts[0].status, 'Completed');
+  assert.equal((await track(booked.data.appointment.trackingKey)).data.status, 'Completed');
 
   await stop();
   await start();
@@ -183,12 +188,31 @@ test('HTTP patient and staff workflows persist through restart', async t => {
   assert.equal((await staffToken(initial[0].id, 'complete')).status, 200);
   assert.equal((await track(first.data.key)).data.status, 'Completed');
 
+  // Book two consecutive appointments on doctor 3, verify waiting count, call next, complete, and call next again
+  const apt2 = (await request('/api/appointments', {
+    doctor: 3, slotDate: today, slotTime: '11:00', reason: 'Skin check 1', request: randomUUID(),
+  })).data.appointment;
+  const apt3 = (await request('/api/appointments', {
+    doctor: 3, slotDate: today, slotTime: '11:30', reason: 'Skin check 2', request: randomUUID(),
+  })).data.appointment;
+  const doc3Queue = (await staffDoctor(3)).data;
+  assert.equal(doc3Queue.counts.Waiting, 2);
+  const next3 = await staffDoctor(3, {action: 'next'});
+  assert.equal(next3.status, 200);
+  assert.equal(next3.data.code, apt2.tokenCode);
+  assert.equal((await staffDoctor(3)).data.active.code, apt2.tokenCode);
+  assert.equal((await staffToken(doc3Queue.tokens.find(tok => tok.code === apt2.tokenCode).id, 'complete')).status, 200);
+  // After completing first appointment's token, Call next works immediately for the second
+  const next3b = await staffDoctor(3, {action: 'next'});
+  assert.equal(next3b.status, 200);
+  assert.equal(next3b.data.code, apt3.tokenCode);
+
   // Hospital analytics dashboard reflects real data
   const analytics = (await request('/api/staff/analytics', undefined, true)).data;
-  assert.equal(analytics.summary.servedToday, 1);
+  assert.equal(analytics.summary.servedToday, 3); // APT-001, first (D1-001), apt2
   assert.equal(analytics.summary.currentlyWaiting, 2); // second (D1-002) and other (D2-004)
   assert.equal(analytics.summary.cancelledTokens, 1);
-  assert.equal(analytics.appointments.Completed, 1);
+  assert.equal(analytics.appointments.Completed, 2);
   assert.ok(analytics.peakHours.length >= 1);
-  assert.ok(analytics.doctorStats.some(d => d.id === 1 && d.servedToday === 1 && d.cancelled === 1));
+  assert.ok(analytics.doctorStats.some(d => d.id === 1 && d.servedToday === 2 && d.cancelled === 1));
 });

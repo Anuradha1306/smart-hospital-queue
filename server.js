@@ -184,6 +184,7 @@ createServer(async (req, res) => {
       const appointment = hospital.bookAppointment({
         doctor: Number(data.doctor),
         patient: patient.id,
+        patientName: patient.name,
         slotDate: field(data.slotDate, 'Appointment date', 10),
         slotTime: field(data.slotTime, 'Appointment time', 5),
         reason: field(data.reason, 'Reason', 250),

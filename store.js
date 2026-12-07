@@ -48,7 +48,8 @@ export class Hospital {
         id INTEGER PRIMARY KEY, code TEXT UNIQUE, tracking TEXT UNIQUE, request TEXT UNIQUE,
         doctor INTEGER REFERENCES doctors(id), name TEXT, reason TEXT, status TEXT,
         priority INTEGER DEFAULT 0, position INTEGER, started INTEGER, ended INTEGER,
-        patient INTEGER REFERENCES patients(id), created_at INTEGER, called_at INTEGER
+        patient INTEGER REFERENCES patients(id), created_at INTEGER, called_at INTEGER,
+        appointment_id INTEGER
       );
       CREATE UNIQUE INDEX IF NOT EXISTS one_active ON tokens(doctor)
         WHERE status IN ('Called', 'In consultation');
@@ -70,7 +71,8 @@ export class Hospital {
         status TEXT NOT NULL DEFAULT 'Scheduled',
         created_at INTEGER NOT NULL,
         arrived_at INTEGER,
-        completed_at INTEGER
+        completed_at INTEGER,
+        token_id INTEGER REFERENCES tokens(id)
       );
       CREATE UNIQUE INDEX IF NOT EXISTS unique_active_slot
         ON appointments(doctor, slot_date, slot_time)
@@ -95,6 +97,13 @@ export class Hospital {
       }
       if (!columns.some(column => column.name === 'called_at')) {
         this.db.exec('ALTER TABLE tokens ADD COLUMN called_at INTEGER');
+      }
+      if (!columns.some(column => column.name === 'appointment_id')) {
+        this.db.exec('ALTER TABLE tokens ADD COLUMN appointment_id INTEGER');
+      }
+      const aptColumns = this.db.prepare('PRAGMA table_info(appointments)').all();
+      if (!aptColumns.some(column => column.name === 'token_id')) {
+        this.db.exec('ALTER TABLE appointments ADD COLUMN token_id INTEGER REFERENCES tokens(id)');
       }
       this.db.exec('CREATE INDEX IF NOT EXISTS tokens_by_patient ON tokens(patient, id)');
       const insert = this.db.prepare('INSERT OR IGNORE INTO doctors(id, name, specialty, available, typical, status) VALUES (?,?,?,?,?,?)');
@@ -154,6 +163,19 @@ export class Hospital {
       .run(id, event, actor, note, Date.now());
   }
 
+  createTokenRecord({doctor, patient, name, reason, request, appointmentId = null, historyEvent = 'Token created'}) {
+    const id = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS next FROM tokens').get().next;
+    const tracking = randomUUID();
+    const code = 'D' + doctor + '-' + String(id).padStart(3, '0');
+    const now = Date.now();
+    this.db.prepare(`INSERT INTO tokens(id,code,tracking,request,doctor,name,reason,status,position,patient,created_at,appointment_id)
+      VALUES (?,?,?,?,?,?,?,'Waiting',?,?,?,?)`).run(
+      id, code, tracking, request, doctor, name, reason, this.position(), patient, now, appointmentId
+    );
+    this.log(id, historyEvent, 'Patient');
+    return {id, code, tracking};
+  }
+
   issue({doctor, patient, name, reason, request}) {
     return this.transaction(() => {
       const existing = this.db.prepare('SELECT * FROM tokens WHERE request = ?').get(request);
@@ -162,14 +184,7 @@ export class Hospital {
         return existing.tracking;
       }
       if (!this.doctor(doctor).available) fail(409, 'This doctor is currently unavailable.');
-      const id = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS next FROM tokens').get().next;
-      const tracking = randomUUID();
-      const code = 'D' + doctor + '-' + String(id).padStart(3, '0');
-      const now = Date.now();
-      this.db.prepare(`INSERT INTO tokens(id,code,tracking,request,doctor,name,reason,status,position,patient,created_at)
-        VALUES (?,?,?,?,?,?,?,'Waiting',?,?,?)`).run(id, code, tracking, request, doctor, name, reason, this.position(), patient, now);
-      this.log(id, 'Token created', 'Patient');
-      return tracking;
+      return this.createTokenRecord({doctor, patient, name, reason, request}).tracking;
     });
   }
 
@@ -207,17 +222,23 @@ export class Hospital {
   patientTokens(patient) {
     const rows = this.db.prepare(`SELECT tokens.id, tokens.code, tokens.tracking AS key, tokens.status,
       tokens.doctor AS doctorId, doctors.name AS doctor, doctors.specialty, doctors.available,
-      doctors.status AS doctorStatus, tokens.created_at AS createdAt
-      FROM tokens JOIN doctors ON doctors.id = tokens.doctor
-      WHERE patient = ? ORDER BY tokens.id DESC`).all(patient);
+      doctors.status AS doctorStatus, tokens.created_at AS createdAt,
+      appointments.code AS appointmentCode, appointments.slot_date AS slotDate, appointments.slot_time AS slotTime
+      FROM tokens
+      JOIN doctors ON doctors.id = tokens.doctor
+      LEFT JOIN appointments ON appointments.id = tokens.appointment_id
+      WHERE tokens.patient = ? ORDER BY tokens.id DESC`).all(patient);
     const cache = new Map();
     return rows.map(row => {
+      const aptMeta = row.appointmentCode
+        ? {appointmentCode: row.appointmentCode, slotDate: row.slotDate, slotTime: row.slotTime}
+        : {};
       if (row.status !== 'Waiting') {
         return {
           code: row.code, key: row.key, status: row.status, doctor: row.doctor,
           specialty: row.specialty, available: !!row.available,
           doctorStatus: row.doctorStatus || (row.available ? 'Available' : 'On break'),
-          ahead: null, estimate: null, createdAt: row.createdAt,
+          ahead: null, estimate: null, createdAt: row.createdAt, ...aptMeta,
         };
       }
       if (!cache.has(row.doctorId)) {
@@ -237,6 +258,7 @@ export class Hospital {
         estimate: ahead >= 0 ? this.waitRange(doc, active, ahead) : null,
         current: active?.code || null,
         createdAt: row.createdAt,
+        ...aptMeta,
       };
     });
   }
@@ -260,11 +282,15 @@ export class Hospital {
     const active = this.active(doctor.id);
     const ahead = token.status === 'Waiting' ? this.waiting(doctor.id).order.findIndex(row => row.id === token.id) : null;
     const avgDuration = Math.round(this.averageDuration(doctor) * 10) / 10;
+    const appointment = token.appointment_id
+      ? this.db.prepare('SELECT code, confirmation, slot_date AS slotDate, slot_time AS slotTime, status FROM appointments WHERE id = ?').get(token.appointment_id)
+      : null;
     return {
       code: token.code, status: token.status, reason: token.reason, doctor: doctor.name,
       specialty: doctor.specialty, available: !!doctor.available, doctorStatus: doctor.status,
       current: active?.code || null, ahead, avgDuration, history: this.history(token.id),
       estimate: ahead === null ? null : this.waitRange(doctor, active, ahead),
+      appointment,
     };
   }
 
@@ -297,7 +323,7 @@ export class Hospital {
       if (Boolean(current.available) !== Boolean(nextAvailable)) {
         const waitingTokens = this.db.prepare("SELECT id FROM tokens WHERE doctor = ? AND status = 'Waiting'").all(id);
         const event = nextAvailable ? 'Queue resumed' : 'Doctor unavailable';
-        const note = nextAvailable ? 'Status: ' + nextStatus : 'Status: ' + nextStatus;
+        const note = 'Status: ' + nextStatus;
         for (const token of waitingTokens) {
           this.log(token.id, event, 'Reception', note);
         }
@@ -308,15 +334,31 @@ export class Hospital {
   staffQueue(id, query) {
     const doctor = this.doctor(id);
     const active = this.active(id);
-    const all = this.db.prepare('SELECT * FROM tokens WHERE doctor = ? ORDER BY id DESC').all(id);
+    const all = this.db.prepare(`SELECT tokens.*,
+      appointments.code AS appointmentCode, appointments.slot_date AS slotDate, appointments.slot_time AS slotTime
+      FROM tokens
+      LEFT JOIN appointments ON appointments.id = tokens.appointment_id
+      WHERE tokens.doctor = ? ORDER BY tokens.id DESC`).all(id);
     const byCode = new Map(all.map(token => [token.code, token]));
     const selected = query ? [byCode.get(query.toUpperCase())].filter(Boolean) : all;
     const order = new Map(this.waiting(id).order.map((token, index) => [token.id, index]));
-    selected.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || b.id - a.id);
+    const statusRank = status => status === 'In consultation' ? -2 : status === 'Called' ? -1 : 0;
+    selected.sort((a, b) =>
+      statusRank(a.status) - statusRank(b.status)
+      || (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity)
+      || b.id - a.id
+    );
     const counts = {};
     for (const token of all) counts[token.status] = (counts[token.status] || 0) + 1;
     return {
       counts,
+      active: active ? {
+        id: active.id,
+        code: active.code,
+        name: active.name,
+        status: active.status,
+        reason: active.reason,
+      } : null,
       avgDuration: Math.round(this.averageDuration(doctor) * 10) / 10,
       tokens: selected.map(({tracking, request, ...token}) => {
         const ahead = order.get(token.id);
@@ -338,32 +380,58 @@ export class Hospital {
       if (!token) fail(404, 'Token not found.');
       const actor = patient ? 'Patient' : 'Reception';
       const {status, id} = token;
+      const now = Date.now();
       if (action === 'priority' && !patient && status === 'Waiting') {
         this.db.prepare('UPDATE tokens SET priority = ? WHERE id = ?').run(options.priority, id);
         this.log(id, options.priority ? 'Priority updated' : 'Priority removed', actor, options.note);
         return;
       }
-      const allowed = {
-        start: ['Called', 'In consultation'],
-        complete: ['In consultation', 'Completed'],
-        missed: ['Called', 'Missed'],
-        requeue: ['Missed', 'Waiting'],
-      };
       if (action === 'cancel' && (status === 'Waiting' || (!patient && status === 'Called'))) {
         this.db.prepare("UPDATE tokens SET status = 'Cancelled' WHERE id = ?").run(id);
         this.log(id, 'Cancelled', actor);
+        if (token.appointment_id) {
+          this.db.prepare("UPDATE appointments SET status = 'Cancelled' WHERE id = ? AND status IN ('Scheduled', 'Arrived')")
+            .run(token.appointment_id);
+        }
         return;
       }
+      const allowed = {
+        start: [['Called'], 'In consultation'],
+        complete: [['In consultation', 'Called'], 'Completed'],
+        missed: [['Called'], 'Missed'],
+        requeue: [['Missed'], 'Waiting'],
+      };
       const rule = Object.hasOwn(allowed, action) ? allowed[action] : null;
-      if (patient || !rule || status !== rule[0]) fail(409, 'This action is unavailable for the current token status.');
+      if (patient || !rule || !rule[0].includes(status)) fail(409, 'This action is unavailable for the current token status.');
+      const started = action === 'start'
+        ? now
+        : action === 'complete'
+          ? (token.started ?? now)
+          : token.started;
       this.db.prepare('UPDATE tokens SET status = ?, priority = ?, position = ?, started = ?, ended = ?, called_at = ? WHERE id = ?')
         .run(rule[1], action === 'requeue' ? 0 : token.priority,
           action === 'requeue' ? this.position() : token.position,
-          action === 'start' ? Date.now() : token.started,
-          action === 'complete' ? Date.now() : token.ended,
+          started,
+          action === 'complete' ? now : token.ended,
           action === 'requeue' ? null : token.called_at,
           id);
       this.log(id, action === 'requeue' ? 'Requeued' : rule[1], actor);
+
+      if (token.appointment_id) {
+        if (action === 'start') {
+          this.db.prepare("UPDATE appointments SET status = 'Arrived', arrived_at = COALESCE(arrived_at, ?) WHERE id = ? AND status = 'Scheduled'")
+            .run(now, token.appointment_id);
+        } else if (action === 'complete') {
+          this.db.prepare("UPDATE appointments SET status = 'Completed', arrived_at = COALESCE(arrived_at, ?), completed_at = ? WHERE id = ?")
+            .run(now, now, token.appointment_id);
+        } else if (action === 'missed') {
+          this.db.prepare("UPDATE appointments SET status = 'No-show' WHERE id = ? AND status = 'Scheduled'")
+            .run(token.appointment_id);
+        } else if (action === 'requeue') {
+          this.db.prepare("UPDATE appointments SET status = 'Scheduled' WHERE id = ? AND status IN ('No-show', 'Arrived')")
+            .run(token.appointment_id);
+        }
+      }
     });
   }
 
@@ -381,17 +449,27 @@ export class Hospital {
     };
   }
 
-  bookAppointment({doctor, patient, slotDate, slotTime, reason, request}) {
+  appointmentRecord(id) {
+    return this.db.prepare(`SELECT appointments.*, doctors.name AS doctorName,
+      tokens.code AS tokenCode, tokens.tracking AS trackingKey, tokens.status AS tokenStatus
+      FROM appointments
+      JOIN doctors ON doctors.id = appointments.doctor
+      LEFT JOIN tokens ON tokens.id = appointments.token_id
+      WHERE appointments.id = ?`).get(id);
+  }
+
+  bookAppointment({doctor, patient, patientName, slotDate, slotTime, reason, request}) {
     return this.transaction(() => {
       const existing = this.db.prepare('SELECT * FROM appointments WHERE request = ?').get(request);
       if (existing) {
         if (existing.patient !== patient) fail(409, 'Start a new appointment booking and try again.');
-        return existing;
+        return this.appointmentRecord(existing.id);
       }
       const doc = this.doctor(doctor);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(slotDate || '')) fail(400, 'Select a valid appointment date.');
       if (slotDate < localDateString()) fail(400, 'Cannot book an appointment in the past.');
       if (!CLINIC_SLOTS.includes(slotTime)) fail(400, 'Select a valid appointment time slot.');
+      const resolvedName = patientName || this.db.prepare('SELECT name FROM patients WHERE id = ?').get(patient)?.name || 'Patient';
       const id = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS next FROM appointments').get().next;
       const code = 'APT-' + String(id).padStart(3, '0');
       const confirmation = randomUUID().slice(0, 8).toUpperCase();
@@ -406,9 +484,17 @@ export class Hospital {
         if (String(error.message).includes('UNIQUE')) fail(409, 'This appointment slot is already booked.');
         throw error;
       }
-      return this.db.prepare(`SELECT appointments.*, doctors.name AS doctorName
-        FROM appointments JOIN doctors ON doctors.id = appointments.doctor
-        WHERE appointments.id = ?`).get(id);
+      const token = this.createTokenRecord({
+        doctor: doc.id,
+        patient,
+        name: resolvedName,
+        reason,
+        request: 'apt-' + request,
+        appointmentId: id,
+        historyEvent: `Appointment booked (${code} · ${slotDate} ${slotTime})`,
+      });
+      this.db.prepare('UPDATE appointments SET token_id = ? WHERE id = ?').run(token.id, id);
+      return this.appointmentRecord(id);
     });
   }
 
@@ -417,8 +503,11 @@ export class Hospital {
       appointments.department, appointments.slot_date AS slotDate, appointments.slot_time AS slotTime,
       appointments.reason, appointments.status, appointments.created_at AS createdAt,
       appointments.arrived_at AS arrivedAt, appointments.completed_at AS completedAt,
-      doctors.id AS doctorId, doctors.name AS doctor
-      FROM appointments JOIN doctors ON doctors.id = appointments.doctor
+      doctors.id AS doctorId, doctors.name AS doctor,
+      tokens.code AS tokenCode, tokens.tracking AS trackingKey, tokens.status AS tokenStatus
+      FROM appointments
+      JOIN doctors ON doctors.id = appointments.doctor
+      LEFT JOIN tokens ON tokens.id = appointments.token_id
       WHERE appointments.patient = ?
       ORDER BY appointments.slot_date ASC, appointments.slot_time ASC, appointments.id DESC`).all(patient);
   }
@@ -429,6 +518,10 @@ export class Hospital {
       if (!appointment) fail(404, 'Appointment not found.');
       if (appointment.status !== 'Scheduled') fail(409, 'Only scheduled appointments can be cancelled.');
       this.db.prepare("UPDATE appointments SET status = 'Cancelled' WHERE id = ?").run(id);
+      if (appointment.token_id) {
+        this.db.prepare("UPDATE tokens SET status = 'Cancelled' WHERE id = ? AND status IN ('Waiting', 'Called')").run(appointment.token_id);
+        this.log(appointment.token_id, 'Cancelled', 'Patient');
+      }
     });
   }
 
@@ -443,10 +536,12 @@ export class Hospital {
       appointments.department, appointments.slot_date AS slotDate, appointments.slot_time AS slotTime,
       appointments.reason, appointments.status, appointments.created_at AS createdAt,
       appointments.arrived_at AS arrivedAt, appointments.completed_at AS completedAt,
-      patients.name AS patientName, doctors.id AS doctorId, doctors.name AS doctor
+      patients.name AS patientName, doctors.id AS doctorId, doctors.name AS doctor,
+      tokens.id AS tokenId, tokens.code AS tokenCode, tokens.status AS tokenStatus
       FROM appointments
       JOIN patients ON patients.id = appointments.patient
       JOIN doctors ON doctors.id = appointments.doctor
+      LEFT JOIN tokens ON tokens.id = appointments.token_id
       ${where}
       ORDER BY appointments.slot_date ASC, appointments.slot_time ASC, appointments.id DESC`).all(...params);
   }
@@ -455,22 +550,37 @@ export class Hospital {
     return this.transaction(() => {
       const appointment = this.db.prepare('SELECT * FROM appointments WHERE id = ?').get(id);
       if (!appointment) fail(404, 'Appointment not found.');
-      const {status} = appointment;
+      const {status, token_id: tokenId} = appointment;
       const now = Date.now();
       if (action === 'arrive' && status === 'Scheduled') {
         this.db.prepare("UPDATE appointments SET status = 'Arrived', arrived_at = ? WHERE id = ?").run(now, id);
+        if (tokenId) this.log(tokenId, 'Patient arrived', 'Reception');
         return;
       }
-      if (action === 'complete' && status === 'Arrived') {
-        this.db.prepare("UPDATE appointments SET status = 'Completed', completed_at = ? WHERE id = ?").run(now, id);
+      if (action === 'complete' && (status === 'Arrived' || status === 'Scheduled')) {
+        this.db.prepare("UPDATE appointments SET status = 'Completed', arrived_at = COALESCE(arrived_at, ?), completed_at = ? WHERE id = ?")
+          .run(now, now, id);
+        if (tokenId) {
+          this.db.prepare("UPDATE tokens SET status = 'Completed', started = COALESCE(started, ?), ended = COALESCE(ended, ?) WHERE id = ? AND status NOT IN ('Completed', 'Cancelled')")
+            .run(now, now, tokenId);
+          this.log(tokenId, 'Completed', 'Reception');
+        }
         return;
       }
       if (action === 'noshow' && status === 'Scheduled') {
         this.db.prepare("UPDATE appointments SET status = 'No-show' WHERE id = ?").run(id);
+        if (tokenId) {
+          this.db.prepare("UPDATE tokens SET status = 'Missed' WHERE id = ? AND status IN ('Waiting', 'Called')").run(tokenId);
+          this.log(tokenId, 'Missed', 'Reception');
+        }
         return;
       }
       if (action === 'cancel' && (status === 'Scheduled' || status === 'Arrived')) {
         this.db.prepare("UPDATE appointments SET status = 'Cancelled' WHERE id = ?").run(id);
+        if (tokenId) {
+          this.db.prepare("UPDATE tokens SET status = 'Cancelled' WHERE id = ? AND status IN ('Waiting', 'Called', 'In consultation')").run(tokenId);
+          this.log(tokenId, 'Cancelled', 'Reception');
+        }
         return;
       }
       fail(409, 'This action is unavailable for the current appointment status.');
