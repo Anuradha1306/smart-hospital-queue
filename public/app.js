@@ -213,18 +213,34 @@ function doctorsPage() {
   search.oninput = specialty.onchange = statusFilter.onchange = sort.onchange = safe(refresh);
   bindForm(app.querySelector('#symptoms'), async ({symptom}) => {
     const text = symptom.toLowerCase();
-    const suggested = [
-      ['Dermatology', /\b(rash|itching|acne|eczema)\b/],
-      ['Orthopedics', /\b(knee pain|back pain|joint pain|sprain)\b/],
-      ['Pediatrics', /\b(child|baby|infant|toddler)\b/],
-    ].filter(([, pattern]) => pattern.test(text)).map(([name]) => name);
-    if (!suggested.length) suggested.push('General Medicine');
-    app.querySelector('#suggestion').textContent = 'Suggested departments · ' + suggested.join(', ');
-    if ([...specialty.options].some(option => option.value === suggested[0])) specialty.value = suggested[0];
-    await refresh();
-  });
-}
 
+    const rules = [
+    ['Pediatrics', /\b(child|children|baby|infant|toddler|kid|kids)\b/],
+
+    ['Dermatology', /\b(rash|itching|acne|eczema|skin problem|skin allergy)\b/],
+
+    ['Cardiology', /\b(heart|cardiac|palpitation|heartbeat|chest pain)\b/],
+
+    ['Orthopedics', /\b(bone|bones|fracture|joint|knee|back pain|sprain|bone weak|weak bones|weakness|weak|feet|foot|leg|legs|ankle|muscle pain|limping)\b/]
+];
+    const suggested = rules
+        .filter(([, pattern]) => pattern.test(text))
+        .map(([name]) => name);
+
+    if (!suggested.length) {
+        suggested.push('General Medicine');
+    }
+
+    app.querySelector('#suggestion').textContent =
+        'Suggested departments · ' + suggested.join(', ');
+
+    if ([...specialty.options].some(option => option.value === suggested[0])) {
+        specialty.value = suggested[0];
+    }
+
+    await refresh();
+});
+}
 function patientSignIn(destination = 'track') {
   let registering = false;
   function render() {
